@@ -2,13 +2,46 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse } from 'smol-toml'
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url))
+test('Antigravity accepts the HRX Codex setup format, rejects foreign URLs and can cancel without storing a key', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'hrx-ide-menu-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const code = baseUrl => 'hrxapi1.' + Buffer.from(JSON.stringify({ client:'codex', baseUrl, apiKey:'demo-secret-key', model:'gpt-a' })).toString('base64url')
+  const cmd = ['setup','antigravity']
+  const output = await invoke(home, cmd, [['Dán mã', code('https://api.hugorix.com/v1')], ['[y/N]', 'n']], {})
+  assert.ok(!output.includes('demo-secret-key'))
+  await assert.rejects(invoke(home, cmd, [['Dán mã', code('https://other.invalid/v1')]], {}), /api.hugorix.com/)
+  await assert.rejects(invoke(home, ['activate','antigravity'], [], {}), /khóa API thường/)
+  await assert.rejects(readFile(join(home,'hrx','antigravity','state.json')), {code:'ENOENT'})
+})
+
+test('Windows IDE setup, status, repair and restore use an isolated state', {skip:process.platform !== 'win32'}, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'hrx-ide-cli-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const app = join(home,'Programs','Antigravity IDE','resources','app')
+  const ext = join(app,'extensions','agy','vscode')
+  await mkdir(ext,{recursive:true})
+  await writeFile(join(app,'product.json'),JSON.stringify({nameLong:'Antigravity IDE',ideVersion:'2.6.0'}))
+  await writeFile(join(ext,'extension.js'),'ANTIGRAVITY_VSCODE_HOST --hub')
+  const mock = 'globalThis.fetch = async (url, options) => { if(url !== "https://api.hugorix.com/v1/models" || options.headers.Authorization !== "Bearer demo-secret-key") throw Error("unexpected request"); return Response.json({data:[{id:"gpt-a"},{id:"gpt-b"}]}) }'
+  const env = {LOCALAPPDATA:home,USERPROFILE:home,HOME:home,NODE_OPTIONS:'--import=data:text/javascript;base64,'+Buffer.from(mock).toString('base64')}
+  const path = join(home,'hrx','antigravity','state.json')
+  const result = await invoke(home, ['setup','antigravity'], [['Dán mã','demo-secret-key'],['[y/N]','y']],env)
+  assert.match(result,/hrx run antigravity/)
+  assert.ok(!result.includes('demo-secret-key'))
+  assert.equal(JSON.parse(await readFile(path,'utf8')).model,'gpt-a')
+  assert.match(await invoke(home,['status','antigravity'],[],env),/2 model HRX/)
+  await invoke(home,['repair','antigravity'],[],env)
+  await invoke(home,['restore','antigravity'],[],env)
+  await assert.rejects(readFile(path),{code:'ENOENT'})
+})
+
 test('hrx opens the client menu, uses the official gateway and cancels without writing credentials', async t => {
   const home = await mkdtemp(join(tmpdir(), 'hrx-menu-'))
   t.after(() => rm(home, { recursive: true, force: true }))

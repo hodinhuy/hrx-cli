@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 export const launcherClients = ['forge', 'jcode', 'smelt', 'webui']
 export const chatClients = ['pi', 'crush', 'droid', 'continue', 'cline', 'kilo', 'qwen', 'codewhale', 'aider', 'roo', ...launcherClients]
-export const clients = ['codex', 'codex-ws', 'claude', 'opencode', 'omp', 'cursor', 'gemini', 'grok', 'antigravity-app', ...chatClients]
+export const clients = ['codex', 'codex-ws', 'claude', 'opencode', 'omp', 'cursor', 'gemini', 'grok', 'antigravity-app', ...chatClients, 'antigravity']
 
 async function firstExisting(paths) {
   for (const path of paths) {

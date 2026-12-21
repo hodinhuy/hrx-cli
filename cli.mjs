@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { stdin, stdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
+import { Writable } from 'node:stream'
 import { homedir } from 'node:os'
 import { join, dirname, delimiter, resolve, isAbsolute } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -28,7 +29,10 @@ if (arg === 'update') {
   }
   process.exit()
 }
-const rl = createInterface({ input: stdin, output: stdout, terminal: Boolean(stdin.isTTY && stdout.isTTY), historySize: 0 })
+let hideInput = false
+const output = new Writable({ write(chunk, encoding, done) { if (hideInput) done(); else stdout.write(chunk, encoding, done) } })
+const rl = createInterface({ input: stdin, output, terminal: Boolean(stdin.isTTY && stdout.isTTY), historySize: 0 })
+const runnable = [...launcherClients, 'antigravity']
 let target = clients.includes(process.argv[3]) ? process.argv[3] : 'codex'
 let urlArg = process.argv[clients.includes(process.argv[3]) ? 4 : 3]
 if (!arg) {
@@ -43,8 +47,8 @@ if (!arg) {
   }
   arg = actions[Number(choice) - 1]
   if (choice === '2') urlArg = 'https://api.hugorix.com/v1'
-  const available = arg === 'run' ? launcherClients : clients.filter(id => {
-    if (arg === 'activate') return !['codex-ws', 'gemini'].includes(id)
+  const available = arg === 'run' ? runnable : clients.filter(id => {
+    if (arg === 'activate') return !['codex-ws', 'gemini', 'antigravity'].includes(id)
     if (arg !== 'setup') return !['cursor', 'codex-ws'].includes(id)
     return true
   })
@@ -58,7 +62,7 @@ if (!arg) {
 }
 const external = !['codex', 'codex-ws'].includes(target)
 const path = external ? await clientFile(target) : join(dir, 'config.toml')
-const scope = external ? [target, createHash('sha256').update(resolve(path || target)).digest('hex').slice(0, 16)] : []
+const scope = target === 'antigravity' ? [target] : external ? [target, createHash('sha256').update(resolve(path || target)).digest('hex').slice(0, 16)] : []
 const dataDir = join(dir, 'hrx', ...scope),
   statePath = join(dataDir, 'state.json')
 if (['-h', '--help'].includes(arg)) {
@@ -66,7 +70,8 @@ if (['-h', '--help'].includes(arg)) {
   console.log(
     'hrx setup [ứng dụng] [URL]\nhrx activate|status|repair|restore [ứng dụng]\nhrx --version\nỨng dụng: ' + clients.join(', ') + '\nsetup dùng khóa API thường. activate dùng mã gói HRX.',
   )
-  console.log('hrx run <ứng dụng> để mở ' + launcherClients.join(', ') + '. Cline dùng bản CLI 3. Roo Code cần nhập tệp HRX.json.')
+  console.log('hrx run <ứng dụng> để mở ' + runnable.join(', ') + '. Cline dùng bản CLI 3. Roo Code cần nhập tệp HRX.json.')
+  console.log('Antigravity IDE trên Windows dùng hrx setup antigravity rồi hrx run antigravity. Antigravity App dùng antigravity-app.')
   process.exit(0)
 }
 const read = async (file, fallback) => {
@@ -334,9 +339,50 @@ async function launch(profile) {
   throw Error('Không tìm thấy ' + executable + ' trong PATH. Cài ứng dụng rồi mở lại terminal.')
 }
 
+async function antigravity(v) {
+  const { assignments, validateOrigin, launchIDE, installInfo } = await import('./antigravity.mjs')
+  if (arg === 'activate') throw Error('Antigravity IDE dùng khóa API thường. Chạy hrx setup antigravity.')
+  if (!['setup', 'run', 'status', 'repair', 'restore'].includes(arg)) throw Error('Xem hrx --help')
+  if (arg === 'restore') {
+    if (v) await unlink(statePath)
+    console.log('Đã gỡ khóa HRX cho Antigravity IDE. Hồ sơ riêng và lịch sử Google vẫn nằm trên máy.')
+    return
+  }
+  if (arg !== 'setup' && !v) throw Error('Chạy hrx setup antigravity trước.')
+  let settings = v
+  if (arg === 'setup') {
+    if (urlArg) validateOrigin(urlArg.replace(/\/$/, '').replace(/\/v1$/, '') + '/v1')
+    stdout.write('Dán mã thiết lập hoặc khóa API của api.hugorix.com rồi nhấn Enter (ẩn khi nhập): ')
+    let input
+    hideInput = true
+    try { input = (await rl.question('')).trim() }
+    finally { hideInput = false; stdout.write('\n') }
+    const parsed = apiKeySetup(input, input.startsWith('hrxapi1.') ? undefined : 'https://api.hugorix.com/v1')
+    validateOrigin(parsed.origin)
+    settings = { kind: 'api-key', origin: parsed.origin, key: parsed.key, model: parsed.model }
+    console.log('HRX mở hồ sơ IDE riêng. Cloud Code đi qua máy chủ cục bộ tới Google. Khi chọn HRX, nội dung và ngữ cảnh chat được gửi tới ' + settings.origin + '.')
+    if ((await rl.question('Lưu khóa trên máy và dùng kết nối này? [y/N] ')).trim().toLowerCase() !== 'y') return
+  }
+  validateOrigin(settings.origin)
+  if (arg !== 'status') await installInfo()
+  const ids = await clientModels(settings, target)
+  const model = ids.includes(settings.model) ? settings.model : ids[0]
+  const ordered = [model, ...ids.filter(id => id !== model)]
+  const slots = assignments(ordered, v?.slots)
+  if (arg === 'status') return console.log(settings.origin + ' · ' + ids.length + ' model HRX · ' + model)
+  const next = { ...settings, model, slots }
+  if (JSON.stringify(next) !== JSON.stringify(v)) await atomic(statePath, JSON.stringify(next))
+  if (arg === 'run') {
+    rl.close()
+    await launchIDE(next, ordered)
+    return
+  }
+  console.log('Đã kết nối ' + ids.length + ' model HRX. Chạy hrx run antigravity để mở IDE.')
+}
+
 async function run() {
   if (urlArg && (arg !== 'setup' || !/^https?:\/\//i.test(urlArg))) throw Error('Ứng dụng hoặc URL không hợp lệ. Xem hrx --help.')
-  if (arg === 'run' && !launcherClients.includes(target)) throw Error('Dùng run với ' + launcherClients.join(', ') + '.')
+  if (arg === 'run' && !runnable.includes(target)) throw Error('Dùng run với ' + runnable.join(', ') + '.')
   if (external && path) await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   await mkdir(dataDir, { recursive: true, mode: 0o700 })
   const lock = join(dataDir, 'cli.lock')
@@ -364,6 +410,7 @@ async function run() {
     if (path) await recover()
     const v = await state()
     const cmd = arg
+    if (target === 'antigravity') return await antigravity(v)
     if (cmd === 'activate') return external || target === 'codex-ws' ? await activateClient(v) : await install(v)
     if (cmd === 'setup') return await setupRegularKey(v)
     if (target === 'cursor') throw Error('Quản lý khóa trong Cursor Settings → Models. Tắt Override OpenAI Base URL để dùng lại kết nối mặc định.')
