@@ -1,0 +1,51 @@
+{
+  "name": "hrx-cli",
+  "version": "0.7.0",
+  "description": "Connect AI coding tools to HRX API, manage access passes and restore client settings.",
+  "type": "module",
+  "bin": {
+    "hrx": "cli.mjs"
+  },
+  "files": [
+    "cli.mjs",
+    "config.mjs",
+    "api-key.mjs",
+    "clients.mjs",
+    "update.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bundleDependencies": [
+    "jsonc-parser",
+    "semver",
+    "smol-toml",
+    "yaml"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1",
+    "semver": "^7.8.6",
+    "smol-toml": "^1.4.2",
+    "yaml": "^2.8.3"
+  },
+  "license": "LGPL-3.0-only",
+  "homepage": "https://api.hugorix.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hodinhuy/hrx-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hodinhuy/hrx-cli/issues"
+  },
+  "keywords": [
+    "hrx",
+    "cli",
+    "codex",
+    "cline",
+    "ai"
+  ]
+}
