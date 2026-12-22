@@ -7,6 +7,57 @@ import { clientConfig, clientModels, clientLaunch, launcherClients, restoreClien
 
 const settings = { origin: 'https://example.test/tenant/v1', key: 'sk-local', model: 'gpt-test', wire: 'responses' }
 const models = ['gpt-test', 'second']
+
+for (const [client, readIDs] of [
+  ['pi', text => JSON.parse(text).providers.hrx.models.map(m => m.id)],
+  ['crush', text => JSON.parse(text).providers.hrx.models.map(m => m.id)],
+  ['kilo', text => Object.keys(jsonc(text).provider.hrx.models)],
+  ['droid', text => JSON.parse(text).customModels.map(m => m.model)],
+  ['continue', text => yaml(text).models.map(m => m.model)],
+  ['qwen', text => JSON.parse(text).modelProviders.openai.map(m => m.id)],
+  ['roo', text => Object.values(JSON.parse(text).providerProfiles.apiConfigs).map(m => m.openAiModelId)],
+  ['jcode', text => toml(text).providers.hrx.models.map(m => m.id)],
+]) test(client + ' supports all, subset, single and scoped passes', () => {
+  const ids = [...models, 'third']
+  const write = (models, extra = {}) => clientConfig(client, '', '', { ...settings, model: 'second', models, ...extra }, ids)
+  const all = write('all')
+  assert.deepEqual(readIDs(all), ['second', 'gpt-test', 'third'])
+  assert.deepEqual(readIDs(write(['third', 'second', 'third'])), ['second', 'third'])
+  assert.deepEqual(readIDs(write(undefined)), ['second'])
+  assert.deepEqual(readIDs(write('all', { kind: 'pass' })), ['second'])
+  for (const bad of [[], ['third'], ['second', 'unknown'], ['second', 1], 'second', null])
+    assert.throws(() => write(bad))
+  assert.equal(restoreClientConfig(client, { original: null, written: all }, all), null)
+  if (client === 'qwen') assert.equal(JSON.parse(all).model.name, 'second')
+  if (client === 'jcode') assert.equal(toml(all).providers.hrx.default_model, 'second')
+  if (client === 'roo') assert.equal(JSON.parse(all).providerProfiles.currentApiConfigName, 'HRX · second')
+})
+
+for (const [client, original, key] of [
+  ['continue', { models: [{ name: 'Personal' }] }, 'models'],
+  ['droid', { customModels: [{ displayName: 'Personal' }] }, 'customModels'],
+]) test(client + ' restores all inserted rows while preserving later user edits', () => {
+  const source = JSON.stringify(original)
+  const written = clientConfig(client, '', source, { ...settings, models: 'all' }, models)
+  const edited = yaml(written)
+  edited[key].push({ name: 'later' })
+  const restore = () => yaml(restoreClientConfig(client, { original: source, written }, JSON.stringify(edited)))
+  assert.deepEqual(restore()[key], [...original[key], { name: 'later' }])
+  edited[key][1].model = 'changed'
+  assert.throws(restore)
+})
+
+test('Claude family overrides use only authorized models', () => {
+  const write = claudeModels => JSON.parse(clientConfig('claude', '', '', { ...settings, claudeModels }, models)).env
+  const env = write({ opus: 'second', sonnet: 'gpt-test', haiku: 'second' })
+  assert.equal(env.ANTHROPIC_MODEL, 'gpt-test')
+  assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'second')
+  assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, 'gpt-test')
+  assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'second')
+  assert.throws(() => write({ opus: 'gone' }))
+  assert.throws(() => write({ other: 'second' }))
+})
+
 test('Cline CLI 3 uses the compatible provider and preserves other credentials and modes', () => {
   const original = JSON.stringify({ version: 1, modes: {}, lastUsedProvider: 'other', providers: { other: { settings: { model: 'old' } } } })
   const written = clientConfig('cline', '', original, settings, models)

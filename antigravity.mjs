@@ -10,6 +10,7 @@ import { mkdir, readFile, writeFile, unlink, copyFile, constants } from 'node:fs
 import { homedir } from 'node:os'
 import { parse, modify, applyEdits } from 'jsonc-parser'
 import { toChat, toAntigravity } from './antigravity-chat.mjs'
+import { effortLevels } from './effort.mjs'
 
 const hosts = ['cloudcode-pa.googleapis.com', 'daily-cloudcode-pa.googleapis.com']
 const maxBody = 32 * 1024 * 1024
@@ -38,17 +39,65 @@ export function assignments(ids, previous = {}) {
   return map
 }
 
+const modelSlug = model => modelPrefix + createHash('sha256').update(model).digest('hex').slice(0, 16)
+
 export function catalogRows(ids, slots) {
   return ids.map(model => {
     const slot = slots[model]
-    const slug = modelPrefix + createHash('sha256').update(model).digest('hex').slice(0, 16)
+    const slug = modelSlug(model)
     return { model, slug, slot, symbol: 'MODEL_PLACEHOLDER_M' + (slot - 1000) }
   })
 }
 
 const normalize = v => String(v ?? '').replace(/^models\//, '')
+
+// Keep old model identities, then allocate variants in rounds so one model
+// cannot crowd the others out. '#' is excluded by the public model ID parser.
+export function effortCatalog(ids, efforts, previous = {}) {
+  const base = Object.fromEntries(Object.entries(previous).filter(([key]) => !key.includes('#')))
+  const slots = assignments(ids, base)
+  let free = capacity - Object.keys(slots).length
+  const groups = ids.map(model => {
+    const levels = ['medium','high','low','xhigh','max'].filter(e => efforts.get(model)?.includes(e))
+    return { model, levels, keys: [model] }
+  })
+  for (let i = 1; free > 0 && i < effortLevels.length; i++) {
+    for (const group of groups) {
+      if (free && group.levels[i]) {
+        group.keys.push(group.model + '#' + group.levels[i])
+        free--
+      }
+    }
+  }
+  const keys = groups.flatMap(group => group.keys)
+  const used = new Set(Object.values(slots))
+  for (const key of keys) {
+    if (key.includes('#') && Object.hasOwn(previous, key) && !used.has(previous[key])) {
+      slots[key] = previous[key]
+      used.add(previous[key])
+    }
+  }
+  const assigned = assignments(keys, slots)
+  const rows = groups.flatMap(({ model, keys, levels }) => {
+    const variants = catalogRows(keys, assigned)
+    if (keys.length === 1) return variants
+    const group = modelSlug(model)
+    return variants.map((row, i) => ({
+      ...row, model, group, effort: levels[i], legacySlug: row.slug, slug: group + '-' + levels[i],
+    }))
+  })
+  return { slots: assigned, rows }
+}
+
+const effortLabels = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max' }
+
+function displayName(row) {
+  const label = effortLabels[row.effort]
+  return 'HRX · ' + row.model + (label ? ' (' + label + ')' : '')
+}
+
 function match(row, key) {
-  return [row.slug, row.symbol, String(row.slot)].includes(normalize(key))
+  return [row.slug, row.legacySlug, row.symbol, String(row.slot)].includes(normalize(key))
 }
 
 export function mergeCatalog(catalog, rows) {
@@ -59,9 +108,33 @@ export function mergeCatalog(catalog, rows) {
   for (const [id, entry] of Object.entries(source)) {
     for (const item of [id, entry?.model, entry?.modelId, entry?.name]) if (item != null) taken.add(normalize(item))
   }
-  const active = rows.filter(r => ![r.slug, r.symbol, String(r.slot)].some(id => taken.has(id)))
+  const grouped = catalog.groupedModels
+  const supportsGroups = grouped && typeof grouped === 'object' && !Array.isArray(grouped)
+  const groups = new Map()
+  const active = rows.filter(row => {
+    if ([row.slug, row.legacySlug, row.symbol, String(row.slot)].some(id => taken.has(id))) return false
+    if (!row.group) return true
+    if (supportsGroups && Object.hasOwn(grouped, row.group)) return false
+    if (!groups.has(row.group)) groups.set(row.group, [])
+    const variants = groups.get(row.group)
+    if (!supportsGroups && variants.length) return false
+    variants.push(row)
+    return true
+  })
+  const groupedModels = { ...grouped }
+  if (supportsGroups) {
+    for (const [id, variants] of groups) {
+      if (variants.length < 2) continue
+      groupedModels[id] = {
+        displayName: displayName({ model: variants[0].model }),
+        supportedThinkingLevels: effortLevels.filter(level => variants.some(row => row.effort === level))
+          .map(level => ({ thinkingSuffix: level, thinkingDisplayName: effortLabels[level] })),
+      }
+    }
+  }
   const added = active.map(row => ({
-    displayName: 'HRX · ' + row.model, model: row.symbol, recommended: true,
+    displayName: displayName(row), model: row.symbol, recommended: true,
+    ...(row.effort && { supportsThinking: true }),
     apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE',
     maxTokens: 128000, maxOutputTokens: 4096,
   }))
@@ -80,7 +153,7 @@ export function mergeCatalog(catalog, rows) {
     return { ...sort, groups }
   })
   if (!appended) sorts.push({ displayName: 'HRX', groups: [{ modelIds: ids }] })
-  return { active, catalog: { ...catalog, [key]: models, agentModelSorts: sorts } }
+  return { active, catalog: { ...catalog, [key]: models, agentModelSorts: sorts, ...(supportsGroups && { groupedModels }) } }
 }
 
 async function collect(stream, encoding = 'identity') {
@@ -122,7 +195,7 @@ function googleRequest(hostname, method, path, source, body, signal) {
 
 export async function sendChat(settings, row, envelope, stream, signal, transport = fetch) {
   validateOrigin(settings.origin)
-  const body = toChat(row.model, envelope)
+  const body = toChat(row.model, envelope, row.effort)
   const response = await transport(settings.origin + '/chat/completions', {
     method: 'POST', redirect: 'error', signal,
     headers: { Authorization: 'Bearer ' + settings.key, 'Content-Type': 'application/json' },
@@ -185,7 +258,7 @@ export function createRelay({ settings, rows, prefix, note, native = googleReque
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240000)])
           const packets = await sendChat(settings, row, envelope, stream, signal, transport)
           await sendPackets(res, packets, stream)
-          note({ event: 'hrx', model: row.model })
+          note({ event: 'hrx', model: row.model, effort: row.effort })
           return
         }
         if (keys.some(k => normalize(k).startsWith(modelPrefix)) || found.length) return fail(res, 409, 'Model HRX không khả dụng. Hãy tải lại danh sách.')
@@ -213,7 +286,7 @@ export function createRelay({ settings, rows, prefix, note, native = googleReque
           const merged = mergeCatalog(value, rows)
           active = merged.active
           out = Buffer.from(JSON.stringify(merged.catalog))
-          note({ event: 'catalog', added: active.length })
+          note({ event: 'catalog', added: active.length, models: new Set(active.map(row => row.model)).size })
         }
       } catch {
         if (catalog) active = []
@@ -249,13 +322,13 @@ export async function installInfo() {
   throw Error('Không tìm thấy Antigravity IDE. Cài và mở IDE một lần trước khi chạy HRX.')
 }
 
-export async function launchIDE(settings, ids) {
+export async function launchIDE(settings, rows) {
   validateOrigin(settings.origin)
   const info = await installInfo()
   const root = join(process.env.LOCALAPPDATA, 'HRX-Antigravity')
   const note = event => {
-    if (event.event === 'catalog') console.log('Đã thêm ' + event.added + '/' + ids.length + ' model HRX vào danh sách Antigravity.')
-    if (event.event === 'hrx') console.log('HRX · ' + event.model + ' · Đã nhận phản hồi.')
+    if (event.event === 'catalog') console.log('Đã thêm ' + event.models + ' model HRX vào Antigravity (' + event.added + ' lựa chọn).')
+    if (event.event === 'hrx') console.log(displayName(event) + ' · Đã nhận phản hồi.')
     if (event.event === 'error' || event.event === 'unchanged') console.error('Không thể hoàn tất ' + event.phase + (event.status ? ' (HTTP ' + event.status + ')' : '') + '.')
   }
   const home = join(root, 'home')
@@ -272,8 +345,6 @@ export async function launchIDE(settings, ids) {
     await mkdir(dir, { recursive: true, mode: 0o700 })
   try { await copyFile(info.runtime, runtime, constants.COPYFILE_EXCL) }
   catch (e) { if (e.code !== 'EEXIST') throw Error('Hãy mở Antigravity IDE một lần để cài agy rồi chạy lại.') }
-  const slots = assignments(ids, settings.slots)
-  const rows = catalogRows(ids, slots)
   const prefix = '/hrx-' + randomUUID()
   const server = createRelay({ settings, rows, prefix, note })
   server.listen(0, '127.0.0.1')

@@ -10,7 +10,7 @@ function nameOf(name) {
 }
 
 // Translate only the conversation. Do not copy account metadata, headers or project IDs.
-export function toChat(model, envelope) {
+export function toChat(model, envelope, effort) {
   const request = envelope.request ?? envelope
   const messages = []
   const pending = []
@@ -61,7 +61,7 @@ export function toChat(model, envelope) {
       tools.set(name, { type: 'function', function: { name, description: decl.description ?? '', parameters } })
     }
   }
-  const body = { model, messages }
+  const body = { model, messages, ...(effort && { reasoning_effort: effort }) }
   const mode = request.toolConfig?.functionCallingConfig?.mode
   if (tools.size && mode !== 'NONE') body.tools = [...tools.values()]
   if (body.tools && mode === 'ANY') body.tool_choice = 'required'

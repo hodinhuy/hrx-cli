@@ -29,7 +29,7 @@ test('Windows IDE setup, status, repair and restore use an isolated state', {ski
   await mkdir(ext,{recursive:true})
   await writeFile(join(app,'product.json'),JSON.stringify({nameLong:'Antigravity IDE',ideVersion:'2.6.0'}))
   await writeFile(join(ext,'extension.js'),'ANTIGRAVITY_VSCODE_HOST --hub')
-  const mock = 'globalThis.fetch = async (url, options) => { if(url !== "https://api.hugorix.com/v1/models" || options.headers.Authorization !== "Bearer demo-secret-key") throw Error("unexpected request"); return Response.json({data:[{id:"gpt-a"},{id:"gpt-b"}]}) }'
+  const mock = 'globalThis.fetch = async (url, options) => { if(url !== "https://api.hugorix.com/v1/models?format=efforts" || options.headers.Authorization !== "Bearer demo-secret-key") throw Error("unexpected request"); return Response.json({data:[{id:"gpt-a"},{id:"gpt-b"}]}) }'
   const env = {LOCALAPPDATA:home,USERPROFILE:home,HOME:home,NODE_OPTIONS:'--import=data:text/javascript;base64,'+Buffer.from(mock).toString('base64')}
   const path = join(home,'hrx','antigravity','state.json')
   const result = await invoke(home, ['setup','antigravity'], [['Dán mã','demo-secret-key'],['[y/N]','y']],env)
@@ -105,12 +105,140 @@ test('setup commands install each client in isolation and Cursor uses the return
       const config = await readFile(file, 'utf8')
       assert.ok(config.includes('/api/v1/hrx/v1') && !config.includes('hrxs_'))
       assert.equal(config.includes('sk-local'), !['jcode', 'forge', 'smelt', 'webui'].includes(client))
+      if (client === 'cline') await assert.rejects(invoke(home, ['model', client, 'other'], [], env), /model của đơn/)
       await invoke(home, ['restore', client], [], env)
       await assert.rejects(readFile(file), { code: 'ENOENT' })
     }
   }
   await assert.rejects(readFile(join(home, 'config.toml')), { code: 'ENOENT' })
 })
+test('hrx model switches only selected models without a new setup code and restores each config', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'hrx-switch-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const env = { HOME: home, USERPROFILE: home, CLINE_PROVIDER_SETTINGS_PATH: join(home, 'providers.json'), CODEWHALE_HOME: home }
+  let ids = ['first', 'second', 'third', 'gpt-image-1']
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer sk-test')
+    res.end(JSON.stringify({ data: ids.map(id => ({ id })) }))
+  })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise(r => server.close(r)))
+  const baseUrl = 'http://127.0.0.1:' + server.address().port + '/v1'
+  const profile = (client, name) => join(home, 'hrx', 'profiles', client, name)
+  const setup = (client, models) => {
+    const data = { client, baseUrl, apiKey: 'sk-test', model: 'first', models }
+    const code = 'hrxapi1.' + Buffer.from(JSON.stringify(data)).toString('base64url')
+    return invoke(home, ['setup', client], [['Dán mã', code], ['[y/N]', 'y']], env)
+  }
+  for (const [client, file] of [
+    ['cline', env.CLINE_PROVIDER_SETTINGS_PATH], ['aider', join(home, '.aider.conf.yml')],
+    ['codewhale', join(home, 'config.toml')], ['smelt', profile('smelt', 'connection.json')],
+    ['forge', profile('forge', '.forge.toml')], ['webui', profile('webui', 'connection.json')],
+  ]) {
+    const original = client === 'cline' ? '{"version":1,"providers":{},"modes":{}}' : null
+    if (original) await writeFile(file, original)
+    await setup(client, ['first', 'third'])
+    const before = await readFile(file, 'utf8')
+    assert.match(before, /first/)
+    await assert.rejects(invoke(home, ['model', client, 'second'], [], env), /không nằm trong danh sách/)
+    assert.equal(await readFile(file, 'utf8'), before)
+    const out = await invoke(home, ['model', client], [['Chọn số model', '2']], env)
+    assert.match(out, /1\. first[\s\S]+2\. third/)
+    assert.doesNotMatch(out, /second|sk-test|gpt-image/)
+    assert.match(await readFile(file, 'utf8'), /third/)
+    await invoke(home, ['model', client, 'first'], [], env)
+    assert.match(await readFile(file, 'utf8'), /first/)
+    await invoke(home, ['restore', client], [], env)
+    if (original) assert.equal(await readFile(file, 'utf8'), original)
+    else await assert.rejects(readFile(file), { code: 'ENOENT' })
+  }
+  await setup('cline', undefined)
+  ids = ['third', 'new', 'gpt-image-1']
+  await invoke(home, ['model', 'cline', 'new'], [], env)
+  const saved = await readFile(env.CLINE_PROVIDER_SETTINGS_PATH, 'utf8')
+  assert.equal(JSON.parse(saved).providers['openai-compatible'].settings.model, 'new')
+  await assert.rejects(invoke(home, ['model', 'cline', 'gpt-image-1'], [], env), /không nằm trong danh sách/)
+  await assert.rejects(invoke(home, ['model', 'cline'], [['Chọn số model', '9']], env), /Số model/)
+  assert.equal(await readFile(env.CLINE_PROVIDER_SETTINGS_PATH, 'utf8'), saved)
+  await invoke(home, ['restore', 'cline'], [], env)
+})
+test('effort switches a saved client without repasting a key, validates levels and restores auto', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'hrx-effort-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const file = join(home, 'providers.json')
+  const env = { HOME: home, USERPROFILE: home, CLINE_PROVIDER_SETTINGS_PATH: file }
+  const server = http.createServer((req,res) => {
+    assert.equal(req.headers.authorization, 'Bearer sk-test')
+    res.end(JSON.stringify({data:[{id:'gpt-6.3-astra',hrx_efforts:['low','high']}]}))
+  })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise(r => server.close(r)))
+  const baseUrl = 'http://127.0.0.1:' + server.address().port + '/tenant/v1'
+  const code = 'hrxapi1.' + Buffer.from(JSON.stringify({client:'cline',baseUrl,apiKey:'sk-test',model:'gpt-6.3-astra'})).toString('base64url')
+  await invoke(home,['setup','cline'],[['Dán mã',code],['[y/N]','y']],env)
+  const url = async () => JSON.parse(await readFile(file,'utf8')).providers['openai-compatible'].settings.baseUrl
+  const change = level => invoke(home,['effort','cline',level],[],env)
+  const choices = await invoke(home,['effort','cline'],[['Chọn mức','2']],env)
+  assert.match(choices,/gpt-6\.3-astra · Thinking effort/)
+  assert.match(choices,/1\. Low[\s\S]*2\. High/)
+  assert.doesNotMatch(choices,/Extra High|Max|sk-test/)
+  assert.equal(await url(),baseUrl.replace('/v1','/effort/high/v1'))
+  await invoke(home,[],[['Chọn thao tác','9'],['Chọn số hoặc','cline'],['Chọn mức','0']],env)
+  assert.equal(await url(),baseUrl)
+  await change('high')
+  assert.equal(await url(),baseUrl.replace('/v1','/effort/high/v1'))
+  await assert.rejects(change('max'),/không được hỗ trợ/)
+  assert.equal(await url(),baseUrl.replace('/v1','/effort/high/v1'))
+  await change('low')
+  assert.equal(await url(),baseUrl.replace('/v1','/effort/low/v1'))
+  await change('auto')
+  assert.equal(await url(),baseUrl)
+  await invoke(home,['restore','cline'],[],env)
+  await assert.rejects(readFile(file),{code:'ENOENT'})
+})
+
+test('Pi refreshes all or selected models on repair, reconfigures once and restores the original file', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'hrx-many-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const env = { PI_CODING_AGENT_DIR: home, CLAUDE_CONFIG_DIR: home }
+  let ids = ['first', 'second', 'third', 'gpt-image-2', 'text-embedding-3-small']
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer sk-demo')
+    res.end(JSON.stringify({ data: [...ids.map(id => ({ id })), { id: 'video', supported_endpoints: ['/v1/videos'] }] }))
+  })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise(r => server.close(r)))
+  const baseUrl = 'http://127.0.0.1:' + server.address().port + '/v1'
+  const file = join(home, 'models.json')
+  const original = '{"providers":{"user":{"models":[]}}}'
+  await writeFile(file, original)
+  const run = cmd => invoke(home, [cmd, 'pi'], [], env)
+  const setup = (options, client = 'pi') => {
+    const code = 'hrxapi1.' + Buffer.from(JSON.stringify({ client, baseUrl, apiKey: 'sk-demo', model: 'second', ...options })).toString('base64url')
+    return invoke(home, ['setup', client], [['Dán mã', code], ['[y/N]', 'y']], env)
+  }
+  const saved = async () => JSON.parse(await readFile(file, 'utf8')).providers.hrx.models.map(entry => entry.id)
+  await setup({})
+  assert.deepEqual(await saved(), ['second'])
+  await setup({ models: 'all' })
+  assert.deepEqual(await saved(), ['second', 'first', 'third'])
+  ids = ['first', 'second', 'fourth']
+  await run('repair')
+  assert.deepEqual(await saved(), ['second', 'first', 'fourth'])
+  await setup({ models: ['first', 'second'] })
+  await run('repair')
+  assert.deepEqual(await saved(), ['second', 'first'])
+  ids = ['second', 'fourth']
+  await assert.rejects(run('repair'), /Danh sách model/)
+  assert.deepEqual(await saved(), ['second', 'first'])
+  await run('restore')
+  assert.equal(await readFile(file, 'utf8'), original)
+  await setup({ claudeModels: { opus: 'fourth', sonnet: 'second', haiku: 'fourth' } }, 'claude')
+  const claude = JSON.parse(await readFile(join(home, 'settings.json'), 'utf8'))
+  assert.equal(claude.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'fourth')
+  await invoke(home, ['restore', 'claude'], [], env)
+})
+
 function invoke(home, args, answers = [], env = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cli, ...args], {

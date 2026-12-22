@@ -1,12 +1,15 @@
 import { access, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { applyEdits, findNodeAtLocation, modify, parse as jsonc, parseTree } from 'jsonc-parser'
+import { applyEdits, modify, parse as jsonc } from 'jsonc-parser'
 import { isMap, isSeq, parseDocument } from 'yaml'
 import { parse as toml } from 'smol-toml'
 import { isDeepStrictEqual } from 'node:util'
+import { readEfforts, openCodeOptions, piOptions, claudeCapabilities } from './effort.mjs'
 
 export const launcherClients = ['forge', 'jcode', 'smelt', 'webui']
+// These configs keep one active model. HRX stores the selection for later switches.
+export const switchClients = ['cline', 'aider', 'codewhale', 'smelt', 'forge', 'webui']
 export const chatClients = ['pi', 'crush', 'droid', 'continue', 'cline', 'kilo', 'qwen', 'codewhale', 'aider', 'roo', ...launcherClients]
 export const clients = ['codex', 'codex-ws', 'claude', 'opencode', 'omp', 'cursor', 'gemini', 'grok', 'antigravity-app', ...chatClients, 'antigravity']
 
@@ -58,21 +61,31 @@ export async function legacyOmpConfig(path) {
 const validId = id => typeof id === 'string' && /^[a-zA-Z0-9@][a-zA-Z0-9@._:/+-]{0,199}$/.test(id) &&
   !['constructor', 'prototype', '__proto__'].includes(id)
 
-export async function clientModels(settings, client) {
+// Older gateways only report IDs. Prefer declared endpoints when present.
+function supportsChat(row) {
+  if (Array.isArray(row.supported_endpoints) && row.supported_endpoints.length)
+    return row.supported_endpoints.some(path => typeof path === 'string' && /(^|\/)chat\/completions\/?$/.test(path))
+  return !/(^|\/)(?:text-embedding|gpt-image|dall-e|whisper|tts|sora|omni-moderation)(?:-|$)/i.test(row.id)
+}
+
+export async function clientModels(settings, client, efforts) {
   if (client === 'antigravity-app') requireAntigravityHttps(settings.origin)
-  const res = await fetch(settings.origin + '/models', {
+  const res = await fetch(settings.origin + (efforts ? '/models?format=efforts' : '/models'), {
     headers: { Authorization: 'Bearer ' + settings.key, Accept: 'application/json' },
     redirect: 'error', signal: AbortSignal.timeout(20000),
   })
   if (!res.ok) throw Error('Không tải được danh mục model (HTTP ' + res.status + ').')
   const catalog = await res.json()
-  const ids = [...new Set((Array.isArray(catalog?.data) ? catalog.data : []).map(m => m?.id).filter(validId))]
+  const rows = Array.isArray(catalog?.data) ? catalog.data : []
+  const filterChat = chatClients.includes(client) && settings.models !== undefined && settings.kind !== 'pass'
+  const ids = [...new Set(rows.filter(row => validId(row?.id) && (!filterChat || supportsChat(row))).map(row => row.id))]
   if (client === 'cursor') {
     const aliases = ids.filter(id => id.startsWith('hrx/') && id.length > 4)
     if (!aliases.length) throw Error('Khóa chưa có alias hrx/. Trong nhóm Composite, thêm tuyến chính xác từ hrx/<tên> tới model nguồn rồi chạy lại.')
     return aliases
   }
   if (!ids.length) throw Error('Khóa chưa có model khả dụng cho ứng dụng.')
+  if (efforts) readEfforts(rows, ids, efforts, client === 'antigravity')
   if (settings.kind === 'pass') {
     if (!ids.includes(settings.model)) throw Error('Model của đơn không còn trong danh mục.')
     return [settings.model]
@@ -98,15 +111,30 @@ function jsonFields(source, changes) {
   return text
 }
 
-// Append only the selected model. Never replace a manually configured HRX entry.
-function chatConfig(client, source, { origin, key, model }) {
-  const name = 'HRX · ' + model
+// Old setup codes and paid passes stay scoped to one model.
+export function selectedModels(client, settings, ids) {
+  const { model, models } = settings
+  if (models === undefined || settings.kind === 'pass') return [model]
+  if (!chatClients.includes(client)) throw Error('Ứng dụng này không hỗ trợ chọn danh sách model.')
+  const requested = models === 'all' ? ids : models
+  const allowed = new Set(ids)
+  if (!Array.isArray(requested) || !requested.length || !requested.includes(model) ||
+      requested.some(id => !validId(id) || !allowed.has(id)))
+    throw Error('Danh sách model không hợp lệ hoặc không còn được khóa cho phép. Chọn lại trên HRX.')
+  return [...new Set([model, ...requested])]
+}
+
+function chatConfig(client, source, { origin, key, model, preferredEffort }, selected, efforts) {
+  const models = selected.map(id => ({ id, name: 'HRX · ' + id, ...(client === 'pi' ? piOptions(efforts.get(id)) : {}) }))
+  const name = models[0].name
   const q = JSON.stringify
   if (launcherClients.includes(client) || client === 'roo') {
     if (source.trim()) throw Error('Tệp riêng cho HRX đã tồn tại. Hãy kiểm tra trước khi thiết lập.')
     if (client === 'roo') {
-      const config = { apiProvider: 'openai', openAiBaseUrl: origin, openAiApiKey: key, openAiModelId: model }
-      return q({ providerProfiles: { currentApiConfigName: name, apiConfigs: { [name]: config } } }, null, 2) + '\n'
+      const apiConfigs = Object.fromEntries(models.map(({ id, name }) => [name, {
+        apiProvider: 'openai', openAiBaseUrl: origin, openAiApiKey: key, openAiModelId: id,
+      }]))
+      return q({ providerProfiles: { currentApiConfigName: name, apiConfigs } }, null, 2) + '\n'
     }
     if (client === 'forge') return `[[providers]]
 id = "hrx"
@@ -128,8 +156,7 @@ api_key_env = "SUB2API_API_KEY"
 default_model = ${q(model)}
 requires_api_key = true
 
-[[providers.hrx.models]]
-id = ${q(model)}
+${selected.map(id => '[[providers.hrx.models]]\nid = ' + q(id)).join('\n\n')}
 `
     if (client === 'webui' && /;/.test(origin)) throw Error('URL Open WebUI không được chứa dấu chấm phẩy.')
     return q({ origin, model }, null, 2) + '\n'
@@ -158,10 +185,10 @@ model = ${q(model)}
     const doc = parseDocument(source.trim() ? source : 'name: HRX\nversion: 1.0.0\nschema: v1\nmodels: []\n')
     const entries = doc.get('models')
     if (doc.errors.length || !isMap(doc.contents) || (doc.has('models') &&
-        (!isSeq(entries) || entries.toJSON().some(entry => entry?.name === name))))
+        (!isSeq(entries) || entries.toJSON().some(entry => models.some(item => item.name === entry?.name)))))
       throw Error('Kiểm tra danh sách models trong config.yaml. Không ghi đè model HRX có sẵn.')
     if (!doc.has('models')) doc.set('models', doc.createNode([]))
-    doc.addIn(['models'], { name, provider: 'openai', model, apiBase: origin, apiKey: key })
+    for (const { id, name } of models) doc.addIn(['models'], { name, provider: 'openai', model: id, apiBase: origin, apiKey: key })
     return doc.toString()
   }
   const errors = []
@@ -180,12 +207,12 @@ model = ${q(model)}
   }
   if (client === 'qwen') {
     const entries = doc.modelProviders?.openai ?? []
-    if (!Array.isArray(entries) || entries.some(entry => entry?.id === model) || doc.env?.HRX_QWEN_API_KEY ||
+    if (!Array.isArray(entries) || entries.some(entry => selected.includes(entry?.id)) || doc.env?.HRX_QWEN_API_KEY ||
       (doc.security?.auth && (typeof doc.security.auth !== 'object' || Array.isArray(doc.security.auth)))) {
       throw Error('Kiểm tra model và khóa HRX đã có trong settings.json của Qwen Code.')
     }
     return jsonFields(source, [
-      [['modelProviders', 'openai', entries.length], { id: model, name, baseUrl: origin, envKey: 'HRX_QWEN_API_KEY' }],
+      [['modelProviders', 'openai'], [...entries, ...models.map(item => ({ ...item, baseUrl: origin, envKey: 'HRX_QWEN_API_KEY' }))]],
       [['env', 'HRX_QWEN_API_KEY'], key], [['security', 'auth', 'selectedType'], 'openai'], [['model', 'name'], model],
     ])
   }
@@ -193,18 +220,17 @@ model = ${q(model)}
     if (doc.provider?.hrx) throw Error('Kilo Code đã có nhà cung cấp hrx.')
     return jsonFields(source, [[['provider', 'hrx'], {
       name: 'HRX', npm: '@ai-sdk/openai-compatible', options: { baseURL: origin, apiKey: key },
-      models: { [model]: { name } },
+      models: Object.fromEntries(models.map(({ id, name }) => [id, { name, ...openCodeOptions(efforts.get(id), 'chat', preferredEffort) }])),
     }]])
   }
   if (client === 'droid') {
     const entries = doc.customModels ?? []
-    if (!Array.isArray(entries) || entries.some(entry => entry?.displayName === name))
+    if (!Array.isArray(entries) || entries.some(entry => models.some(item => item.name === entry?.displayName)))
       throw Error('Kiểm tra danh sách customModels. Không ghi đè model HRX có sẵn.')
-    const entry = { displayName: name, provider: 'generic-chat-completion-api', model, baseUrl: origin, apiKey: key }
-    return jsonFields(source, [[['customModels', entries.length], entry]])
+    const additions = models.map(({ id, name }) => ({ displayName: name, provider: 'generic-chat-completion-api', model: id, baseUrl: origin, apiKey: key }))
+    return jsonFields(source, [[['customModels'], [...entries, ...additions]]])
   }
   if (doc.providers && Object.hasOwn(doc.providers, 'hrx')) throw Error('Đã có provider hrx trong cấu hình.')
-  const models = [{ id: model, name }]
   const provider = client === 'pi'
     ? { api: 'openai-completions', baseUrl: origin, apiKey: key, models }
     : { type: 'completions', base_url: origin, api_key: key, models }
@@ -231,19 +257,35 @@ export function clientLaunch(client, file, { key, model, origin }) {
   throw Error('Mở ứng dụng trực tiếp sau khi thiết lập.')
 }
 
-export function clientConfig(client, file, source, settings, ids) {
+export function clientConfig(client, file, source, settings, ids, efforts = new Map()) {
   const { key, origin, model } = settings
   if (!ids.length || !ids.includes(model) || !ids.every(validId)) throw Error('Model không có trong danh mục của khóa.')
   const root = origin.replace(/\/v1$/, '')
   if (!/^[A-Za-z0-9._~+/=-]+$/.test(key) || /[{}\r\n]/.test(decodeURI(origin))) throw Error('Địa chỉ hoặc khóa không hợp lệ cho cấu hình ứng dụng.')
   if (chatClients.includes(client)) {
     if (/[!$\x00-\x1f]/.test(decodeURI(origin))) throw Error('Địa chỉ API chứa ký tự không hợp lệ cho ứng dụng.')
-    return chatConfig(client, source, settings)
+    return chatConfig(client, source, settings, selectedModels(client, settings, ids), efforts)
   }
   if (client === 'claude') {
+    const roles = settings.claudeModels ?? {}
+    if (typeof roles !== 'object' || Array.isArray(roles) ||
+        Object.entries(roles).some(([role, id]) => !['opus', 'sonnet', 'haiku'].includes(role) || !ids.includes(id)))
+      throw Error('Model Claude không còn trong danh mục của khóa. Chọn lại trên HRX.')
     const env = { ANTHROPIC_BASE_URL: root, ANTHROPIC_AUTH_TOKEN: key, ANTHROPIC_MODEL: model,
-      ANTHROPIC_DEFAULT_OPUS_MODEL: model, ANTHROPIC_DEFAULT_SONNET_MODEL: model, ANTHROPIC_DEFAULT_HAIKU_MODEL: model, CLAUDE_CODE_SUBAGENT_MODEL: model }
-    return jsonFields(source, Object.entries(env).map(([name, value]) => [['env', name], value]))
+      ANTHROPIC_DEFAULT_OPUS_MODEL: roles.opus ?? model, ANTHROPIC_DEFAULT_SONNET_MODEL: roles.sonnet ?? model,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: roles.haiku ?? model, CLAUDE_CODE_SUBAGENT_MODEL: model }
+    for (const role of ['OPUS','SONNET','HAIKU']) {
+      const field = 'ANTHROPIC_DEFAULT_' + role + '_MODEL'
+      const caps = claudeCapabilities(env[field], efforts.get(env[field]))
+      if (caps) env[field + '_SUPPORTED_CAPABILITIES'] = caps
+    }
+    if (settings.claudeModels) env.ANTHROPIC_SMALL_FAST_MODEL = env.ANTHROPIC_DEFAULT_HAIKU_MODEL
+    // Claude Code 2.1.354 silently lowers settings.effortLevel=max to high.
+    if (settings.preferredEffort === 'max' && efforts.get(model)?.includes('max')) env.CLAUDE_CODE_EFFORT_LEVEL = 'max'
+    const fields = Object.entries(env).map(([name, value]) => [['env', name], value])
+    if (settings.claudeModels) fields.push([['model'], model])
+    if (settings.preferredEffort && efforts.get(model)?.includes(settings.preferredEffort)) fields.push([['effortLevel'], settings.preferredEffort])
+    return jsonFields(source, fields)
   }
   if (client === 'antigravity-app') {
     requireAntigravityHttps(origin)
@@ -259,10 +301,10 @@ export function clientConfig(client, file, source, settings, ids) {
     if (client === 'opencode') {
       const npm = messages ? '@ai-sdk/anthropic' : responses ? '@ai-sdk/openai' : '@ai-sdk/openai-compatible'
       return jsonFields(source, [[['provider', 'hrx'], { name: 'HRX', npm, options: { baseURL: origin, apiKey: key },
-        models: Object.fromEntries(ids.map(id => [id, { name: id, ...(responses ? { options: { store: false } } : {}) }])) }]])
+        models: Object.fromEntries(ids.map(id => [id, { name: id, ...openCodeOptions(efforts.get(id), settings.wire, settings.preferredEffort) }])) }]])
     }
     const provider = { baseUrl: origin, apiKey: key, auth: 'apiKey', authHeader: true,
-      api: messages ? 'anthropic-messages' : responses ? 'openai-responses' : 'openai-completions', models: ids.map(id => ({ id, name: id })) }
+      api: messages ? 'anthropic-messages' : responses ? 'openai-responses' : 'openai-completions', models: ids.map(id => ({ id, name: id, ...piOptions(efforts.get(id)) })) }
     const document = parseDocument(source)
     if (document.errors.length) throw Error('Tệp models.yml không hợp lệ.')
     document.setIn(['providers', 'hrx'], provider)
@@ -288,6 +330,17 @@ export function clientConfig(client, file, source, settings, ids) {
   throw Error('Ứng dụng không hỗ trợ ghi tệp cấu hình.')
 }
 
+// Models are appended on install. Reconcile by value, even if a user reordered the list.
+function installedIndexes(before, after, current) {
+  const added = after.slice(before?.length ?? 0)
+  return added.map(item => {
+    const index = current.findIndex(entry => isDeepStrictEqual(entry, item))
+    if (index < 0 || current.some((entry, i) => i !== index && isDeepStrictEqual(entry, item)))
+      throw Error('Model HRX đã thay đổi hoặc bị trùng. Kiểm tra cấu hình trước khi khôi phục.')
+    return index
+  }).sort((a, b) => b - a)
+}
+
 export function restoreClientConfig(client, state, current) {
   if (current === state.written) return state.original
   const conflict = () => { throw Error('Phần cấu hình HRX đã thay đổi. Lưu lại chỉnh sửa trước khi khôi phục.') }
@@ -295,17 +348,17 @@ export function restoreClientConfig(client, state, current) {
     const remainder = current.slice(state.written.length)
     if (/^\s*\[/.test(remainder)) return (state.original ?? '') + '\n' + remainder
   }
-  if (['codewhale', 'aider', 'qwen', 'roo', ...launcherClients].includes(client)) return conflict()
+  if (['codewhale', 'aider', 'roo', ...launcherClients].includes(client)) return conflict()
   if (!current || !['claude', 'opencode', 'omp', 'antigravity-app', ...chatClients].includes(client)) return conflict()
   if (client === 'continue') {
     const doc = parseDocument(current)
     if (doc.errors.length || !isSeq(doc.get('models'))) return conflict()
     const entries = doc.get('models').toJSON()
     const written = parseDocument(state.written).get('models').toJSON()
-    const index = entries.findIndex(entry => isDeepStrictEqual(entry, written.at(-1)))
-    if (index < 0) return conflict()
-    doc.deleteIn(['models', index])
-    if (entries.length === 1 && !parseDocument(state.original ?? '').has('models')) doc.delete('models')
+    const original = parseDocument(state.original ?? '')
+    const indexes = installedIndexes(original.get('models')?.toJSON(), written, entries)
+    for (const index of indexes) doc.deleteIn(['models', index])
+    if (entries.length === indexes.length && !original.has('models')) doc.delete('models')
     return doc.toString()
   }
   if (client === 'omp') {
@@ -317,6 +370,21 @@ export function restoreClientConfig(client, state, current) {
     return doc.toString()
   }
   const before = jsonc(state.original || '{}'), after = jsonc(state.written), now = jsonc(current)
+  if (client === 'qwen') {
+    const entries = now?.modelProviders?.openai
+    if (!Array.isArray(entries) || now.env?.HRX_QWEN_API_KEY !== after.env.HRX_QWEN_API_KEY ||
+        now.security?.auth?.selectedType !== 'openai') return conflict()
+    const indexes = installedIndexes(before.modelProviders?.openai, after.modelProviders.openai, entries)
+    const changes = []
+    if (indexes.some(index => entries[index].id === now.model?.name)) {
+      changes.push([['model', 'name'], before.model?.name])
+    } else if (now.model?.name !== before.model?.name) return conflict()
+    for (const index of indexes) entries.splice(index, 1)
+    changes.push([['modelProviders', 'openai'], entries.length || before.modelProviders?.openai ? entries : undefined],
+      [['env', 'HRX_QWEN_API_KEY'], before.env?.HRX_QWEN_API_KEY],
+      [['security', 'auth', 'selectedType'], before.security?.auth?.selectedType])
+    return jsonFields(current, changes)
+  }
   if (client === 'cline') {
     const id = 'openai-compatible'
     if (!isDeepStrictEqual(now?.providers?.[id]?.settings, after.providers[id].settings)) return conflict()
@@ -331,18 +399,10 @@ export function restoreClientConfig(client, state, current) {
   }
   if (client === 'droid') {
     if (!Array.isArray(now?.customModels)) return conflict()
-    const index = now.customModels.findIndex(entry => isDeepStrictEqual(entry, after.customModels.at(-1)))
-    if (index < 0) return conflict()
-    // jsonc-parser 3.3.1 leaves the final '}' behind when removing a compact array's last object.
-    if (index > 0 && index === now.customModels.length - 1) {
-      const errors = []
-      const array = findNodeAtLocation(parseTree(current, errors, { allowTrailingComma: true }), ['customModels'])
-      if (errors.length) return conflict()
-      const previous = array.children[index - 1], last = array.children[index]
-      return current.slice(0, previous.offset + previous.length) + current.slice(last.offset + last.length)
-    }
-    const path = now.customModels.length === 1 && !before.customModels ? ['customModels'] : ['customModels', index]
-    return jsonFields(current, [[path, undefined]])
+    const indexes = installedIndexes(before.customModels, after.customModels, now.customModels)
+    for (const index of indexes) now.customModels.splice(index, 1)
+    const remaining = now.customModels.length || before.customModels ? now.customModels : undefined
+    return jsonFields(current, [[['customModels'], remaining]])
   }
   if (client === 'pi' || client === 'crush') {
     if (!isDeepStrictEqual(now?.providers?.hrx, after.providers.hrx)) return conflict()
@@ -367,5 +427,12 @@ export function restoreClientConfig(client, state, current) {
     if (!isDeepStrictEqual(now?.[group]?.[name], after[group][name])) return conflict()
     return [[group, name], before[group]?.[name]]
   })
+  if (client === 'claude') {
+    for (const field of ['effortLevel','model']) {
+      if (before[field] === after[field]) continue
+      if (now[field] !== after[field]) return conflict()
+      changes.push([[field], before[field]])
+    }
+  }
   return jsonFields(current, changes)
 }

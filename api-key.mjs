@@ -1,3 +1,5 @@
+import { effortLevels } from './effort.mjs'
+
 function normalizeBase(value) {
   let url
   try {
@@ -27,14 +29,18 @@ export function apiKeySetup(input, url) {
   }
   if (typeof data?.apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(data.apiKey) || /^(hrx1\.|hrxs_|hrxk_)/.test(data.apiKey))
     throw Error('Cần khóa API thường. Với mã gói HRX, dùng hrx activate.')
+  if (data.effort !== undefined && !effortLevels.includes(data.effort)) throw Error('Mức suy luận không hợp lệ.')
   return {
     kind: 'api-key',
+    ...(data.effort && { preferredEffort: data.effort }),
     origin: normalizeBase(data.baseUrl),
     key: data.apiKey,
     client: typeof data.client === 'string' ? data.client : undefined,
     cursorAliases: data.cursorAliases === true,
     wire: ['messages', 'responses', 'chat'].includes(data.wire) ? data.wire : 'chat',
     model: typeof data.model === 'string' ? data.model : '',
+    ...(data.models !== undefined && { models: data.models }),
+    ...(data.claudeModels !== undefined && { claudeModels: data.claudeModels }),
     openai: data.openai === true,
     websocket: data.websocket === true,
     localCatalog: data.localCatalog === true,
@@ -54,6 +60,20 @@ export async function fetchCodexManifest(setup) {
   return { text, manifest }
 }
 
+// The Windows 0.142.5 client ignores remote provider discovery and rejects
+// audio or missing base_instructions when importing a local catalog.
+export function codexLocalCatalog(text, version) {
+  if (version !== '0.142.5') return
+  const manifest = JSON.parse(text)
+  if (!manifest.models.some(m => m?.model_messages?.instructions_template || m?.base_instructions)) return
+  for (const m of manifest.models) {
+    if (!m || typeof m !== 'object') continue
+    if (Array.isArray(m.input_modalities)) m.input_modalities = m.input_modalities.filter(v => v !== 'audio')
+    m.base_instructions ??= m.model_messages?.instructions_template ?? ''
+  }
+  return JSON.stringify(manifest)
+}
+
 export async function apiKeyCatalog(setup) {
   const { text, manifest } = await fetchCodexManifest(setup)
   const models = Array.isArray(manifest?.models) ? manifest.models.filter(m =>
@@ -63,7 +83,10 @@ export async function apiKeyCatalog(setup) {
   const selected = models.find(m => m.slug === setup.model) || models[0]
   const efforts = Array.isArray(selected.supported_reasoning_levels)
     ? selected.supported_reasoning_levels.map(level => level?.effort).filter(v => typeof v === 'string') : []
-  const effort = efforts.includes(selected.default_reasoning_level)
-    ? selected.default_reasoning_level : efforts.find(v => v !== 'none')
-  return { text, count: models.length, model: selected.slug, effort }
+  if (setup.preferredEffort && !efforts.includes(setup.preferredEffort)) {
+    throw Error(selected.slug + ' không hỗ trợ mức ' + setup.preferredEffort + '. Chọn lại mức suy luận trên HRX.')
+  }
+  const effort = setup.preferredEffort || (efforts.includes(selected.default_reasoning_level)
+    ? selected.default_reasoning_level : efforts.find(v => v !== 'none'))
+  return { text, count: models.length, model: selected.slug, effort, levels: efforts }
 }

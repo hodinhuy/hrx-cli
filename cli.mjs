@@ -4,14 +4,16 @@ import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
 import { homedir } from 'node:os'
 import { join, dirname, delimiter, resolve, isAbsolute } from 'node:path'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { access, constants, mkdir, open, readFile, rename, unlink, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { parse } from 'smol-toml'
 import { configure, delivery, restore } from './config.mjs'
-import { apiKeySetup, apiKeyCatalog, fetchCodexManifest } from './api-key.mjs'
-import { clients, chatClients, launcherClients, clientFile, clientLaunch, clientModels, clientConfig, restoreClientConfig, legacyOmpConfig, requireAntigravityHttps } from './clients.mjs'
+import { apiKeySetup, apiKeyCatalog, fetchCodexManifest, codexLocalCatalog } from './api-key.mjs'
+import { clients, chatClients, switchClients, selectedModels, launcherClients, clientFile, clientLaunch, clientModels, clientConfig, restoreClientConfig, legacyOmpConfig, requireAntigravityHttps } from './clients.mjs'
 import { getUpdateNotice, updateCli } from './update.mjs'
+import { effortLevels, effortOrigin } from './effort.mjs'
 
 const dir = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'))
 let arg = process.argv[2]
@@ -34,20 +36,22 @@ const output = new Writable({ write(chunk, encoding, done) { if (hideInput) done
 const rl = createInterface({ input: stdin, output, terminal: Boolean(stdin.isTTY && stdout.isTTY), historySize: 0 })
 const runnable = [...launcherClients, 'antigravity']
 let target = clients.includes(process.argv[3]) ? process.argv[3] : 'codex'
-let urlArg = process.argv[clients.includes(process.argv[3]) ? 4 : 3]
+const modelArg = arg === 'model' ? process.argv[4] : undefined
+let urlArg = ['model', 'effort'].includes(arg) ? undefined : process.argv[clients.includes(process.argv[3]) ? 4 : 3]
 if (!arg) {
   console.log('HRX CLI ' + version + ' · https://api.hugorix.com')
-  const actions = ['setup', 'setup', 'activate', 'status', 'repair', 'restore', 'run']
-  console.log('1. Dán mã thiết lập từ trang Khóa API\n2. Dùng khóa API của api.hugorix.com\n3. Kích hoạt gói HRX\n4. Xem trạng thái\n5. Sửa kết nối\n6. Khôi phục cấu hình\n7. Mở ứng dụng\n0. Thoát')
+  const actions = ['setup', 'setup', 'activate', 'status', 'repair', 'restore', 'run', 'model', 'effort']
+  console.log('1. Dán mã thiết lập từ trang Khóa API\n2. Dùng khóa API của api.hugorix.com\n3. Kích hoạt gói HRX\n4. Xem trạng thái\n5. Sửa kết nối\n6. Khôi phục cấu hình\n7. Mở ứng dụng\n8. Đổi model\n9. Mức suy luận · Thinking effort\n0. Thoát')
   const choice = (await rl.question('Chọn thao tác [1]: ')).trim() || '1'
   if (choice === '0') process.exit(0)
-  if (!/^[1-7]$/.test(choice)) {
-    console.error('Chọn một số từ 0 đến 7.')
+  if (!/^[1-9]$/.test(choice)) {
+    console.error('Chọn một số từ 0 đến 9.')
     process.exit(1)
   }
   arg = actions[Number(choice) - 1]
   if (choice === '2') urlArg = 'https://api.hugorix.com/v1'
-  const available = arg === 'run' ? runnable : clients.filter(id => {
+  const available = arg === 'model' ? switchClients : arg === 'run' ? runnable : clients.filter(id => {
+    if (arg === 'effort') return !['codex-ws', 'cursor', 'antigravity'].includes(id)
     if (arg === 'activate') return !['codex-ws', 'gemini', 'antigravity'].includes(id)
     if (arg !== 'setup') return !['cursor', 'codex-ws'].includes(id)
     return true
@@ -71,6 +75,8 @@ if (['-h', '--help'].includes(arg)) {
     'hrx setup [ứng dụng] [URL]\nhrx activate|status|repair|restore [ứng dụng]\nhrx --version\nỨng dụng: ' + clients.join(', ') + '\nsetup dùng khóa API thường. activate dùng mã gói HRX.',
   )
   console.log('hrx run <ứng dụng> để mở ' + runnable.join(', ') + '. Cline dùng bản CLI 3. Roo Code cần nhập tệp HRX.json.')
+  console.log('hrx model <ứng dụng> [model-id] để đổi model đã thiết lập cho ' + switchClients.join(', ') + '.')
+  console.log('hrx effort <ứng dụng> [auto|low|medium|high|xhigh|max] để mở menu hoặc đổi mức suy luận mặc định. Cursor và Antigravity IDE dùng menu kết nối riêng.')
   console.log('Antigravity IDE trên Windows dùng hrx setup antigravity rồi hrx run antigravity. Antigravity App dùng antigravity-app.')
   process.exit(0)
 }
@@ -211,11 +217,13 @@ async function savePassConfiguration(existing, base, old, origin, key, { model, 
 }
 async function saveConfiguration(existing, base, old, settings, catalog) {
   const options = settings.kind === 'api-key' ? { ...settings, effort: catalog.effort } : undefined
+  const legacy = codexLocalCatalog(catalog.text, await installedCodexVersion())
+  const text = legacy ?? catalog.text
   let catalogPath
-  if (!options || settings.localCatalog || Buffer.byteLength(catalog.text) > 1024 * 1024 || parse(base).model_catalog_json) {
-    const hash = createHash('sha256').update(catalog.text).digest('hex')
+  if (legacy || !options || settings.localCatalog || Buffer.byteLength(text) > 1024 * 1024 || parse(base).model_catalog_json) {
+    const hash = createHash('sha256').update(text).digest('hex')
     catalogPath = join(dataDir, 'models-' + hash + '.json')
-    await atomic(catalogPath, catalog.text)
+    await atomic(catalogPath, text)
   }
   const result = configure(base, settings.origin, settings.model, settings.key, options, catalogPath)
   const backup = join(dataDir, 'config-' + randomUUID() + '.toml')
@@ -232,6 +240,7 @@ async function setupRegularKey(old) {
   const url = urlArg
   const input = await rl.question(url ? 'Dán khóa API rồi nhấn Enter: ' : 'Dán mã thiết lập từ trang Khóa API rồi nhấn Enter: ')
   const settings = apiKeySetup(input, url)
+  if (url && chatClients.includes(target)) settings.models = 'all'
   if (settings.client && settings.client !== target) throw Error('Mã thiết lập dành cho ' + settings.client + '. Sao chép lệnh và mã từ cùng một tab.')
   if (target === 'codex-ws') settings.websocket = true
   if (target === 'antigravity-app') requireAntigravityHttps(settings.origin)
@@ -243,21 +252,52 @@ async function setupRegularKey(old) {
   await saveConfiguration(existing, base, old, { ...settings, model: catalog.model }, catalog)
   console.log('Đã cấu hình khóa API · ' + catalog.model + '. Mở lại Codex.')
 }
-async function saveClient(old, settings) {
+async function pickModel(ids, fallback) {
+  ids.forEach((id, i) => console.log((i + 1) + '. ' + id))
+  const answer = (await rl.question('Chọn số model, hoặc Enter để dùng ' + fallback + ': ')).trim()
+  if (!answer) return fallback
+  if (!/^[1-9]\d*$/.test(answer) || !ids[Number(answer) - 1]) throw Error('Số model không hợp lệ.')
+  return ids[Number(answer) - 1]
+}
+
+async function pickEffort(model, supported, current) {
+  const labels = { auto: 'Theo ứng dụng', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max' }
+  const choices = ['auto', ...effortLevels.filter(level => supported?.includes(level))]
+  if (choices.length === 1 && !current) throw Error('Không có mức suy luận khả dụng cho ' + model + '.')
+  console.log(model + ' · Thinking effort')
+  choices.forEach((level, i) => console.log(i + '. ' + labels[level] + (level === (current || 'auto') ? ' ✓' : '')))
+  const answer = (await rl.question('Chọn mức hoặc Enter để giữ nguyên: ')).trim().toLowerCase()
+  if (!answer) return
+  const level = /^\d$/.test(answer) ? choices[Number(answer)] : answer
+  if (!choices.includes(level)) throw Error('Mức suy luận không được hỗ trợ cho ' + model + '.')
+  return level
+}
+
+async function saveClient(old, settings, action = 'setup') {
   if (target === 'cursor' && settings.kind === 'api-key' && !settings.cursorAliases) {
     if (!settings.origin.endsWith('/cursor/v1')) settings = { ...settings, origin: settings.origin.replace(/\/v1$/, '/cursor/v1') }
   }
-  const ids = await clientModels(settings, target)
+  const efforts = settings.kind === 'api-key' && (action === 'effort' || ['opencode','omp','pi','kilo','claude'].includes(target)) ? new Map() : undefined
+  const ids = await clientModels(settings, target, efforts)
+  if (action === 'effort') {
+    if (!ids.includes(settings.model)) throw Error('Model đã chọn không còn trong danh mục của khóa.')
+    const level = process.argv[4] ?? await pickEffort(settings.model, efforts.get(settings.model), settings.preferredEffort)
+    if (!level) return
+    settings = { ...settings, preferredEffort: level === 'auto' ? undefined : level }
+    if (level !== 'auto' && !efforts.get(settings.model)?.includes(level))
+      throw Error('Mức suy luận không được hỗ trợ cho ' + settings.model + '.')
+    settings = { ...settings, origin: effortOrigin(settings.origin, settings.preferredEffort) }
+  }
   const selectedClient = target === 'antigravity-app' || chatClients.includes(target)
-  if (selectedClient && settings.model && !ids.includes(settings.model)) throw Error('Model đã chọn không còn trong danh mục của khóa. Chọn lại model trong HRX.')
+  if ((selectedClient || settings.claudeModels) && settings.model && !ids.includes(settings.model) &&
+      !(action !== 'setup' && settings.models === 'all')) throw Error('Model đã chọn không còn trong danh mục của khóa. Chọn lại model trong HRX.')
   let model = ids.includes(settings.model) ? settings.model : ids[0]
-  if (ids.length > 1 && (['claude', 'cursor', 'gemini'].includes(target) || (selectedClient && !settings.model))) {
-    ids.forEach((id, i) => console.log((i + 1) + '. ' + id))
-    const answer = (await rl.question('Chọn số model, hoặc Enter để dùng ' + model + ': ')).trim()
-    if (answer) {
-      if (!/^[1-9]\d*$/.test(answer) || !ids[Number(answer) - 1]) throw Error('Số model không hợp lệ.')
-      model = ids[Number(answer) - 1]
-    }
+  if (action === 'model') {
+    const options = selectedModels(target, { ...settings, model }, ids)
+    if (modelArg && !options.includes(modelArg)) throw Error('Model không nằm trong danh sách đã chọn cho ' + target + '.')
+    model = modelArg || await pickModel(options, model)
+  } else if (action !== 'effort' && ids.length > 1 && !settings.claudeModels && !settings.models && (['claude', 'cursor', 'gemini'].includes(target) || (selectedClient && !settings.model))) {
+    model = await pickModel(ids, model)
   }
   if (target === 'cursor') {
     console.log('Cursor Settings → Models → OpenAI API Key\n' + settings.key + '\nOverride OpenAI Base URL\n' + settings.origin + '\nAdd Custom Model\n' + model)
@@ -266,8 +306,20 @@ async function saveClient(old, settings) {
   const current = await read(path, null)
   const original = old ? restoreClientConfig(target, old, current) : current
   const source = original ?? (target === 'omp' ? await legacyOmpConfig(path) : '')
-  const written = clientConfig(target, path, source, { ...settings, model }, ids)
+  const written = clientConfig(target, path, source, { ...settings, model }, ids, efforts)
   await persist(current, written, { ...settings, model, original, written })
+  if (['pi','omp'].includes(target) && settings.preferredEffort) {
+    console.log('Mở với mức đã chọn: ' + target + ' --model hrx/' + model + ' --thinking ' + settings.preferredEffort)
+    console.log('Nếu mở trực tiếp, mức đang chọn trong ứng dụng được ưu tiên.')
+    if (action === 'effort') return
+  }
+  if (action === 'effort') return console.log('Mức suy luận mặc định của ' + target + ' · ' + (settings.preferredEffort || 'auto') + '. Mở lại ứng dụng để áp dụng.')
+  if (settings.models && chatClients.includes(target)) {
+    const count = selectedModels(target, { ...settings, model }, ids).length
+    if (switchClients.includes(target)) {
+      console.log('Đang dùng ' + model + '. HRX có ' + count + ' model. Để đổi, chạy hrx model ' + target + '.')
+    } else console.log('Đã cấu hình ' + count + ' model HRX. Ưu tiên ' + model + '.')
+  }
   if (launcherClients.includes(target)) {
     console.log('Đã lưu kết nối. Để mở ứng dụng, chạy: hrx run ' + target)
     return
@@ -318,14 +370,31 @@ async function persist(before, after, next) {
   await recover()
 }
 
-async function launch(profile) {
-  const { command, args, env, cwd } = profile
+async function findExecutable(command) {
   const executable = process.platform === 'win32' ? command + '.exe' : command
   // Do not let a same-named executable in the project directory receive the API key.
   for (const folder of (process.env.PATH || '').split(delimiter)) {
     if (!isAbsolute(folder) || resolve(folder) === process.cwd()) continue
     const bin = join(folder, executable)
     try { await access(bin, constants.X_OK) } catch { continue }
+    return bin
+  }
+}
+
+async function installedCodexVersion() {
+  if (process.platform !== 'win32') return
+  const bin = await findExecutable('codex')
+  if (!bin) return
+  try {
+    const { stdout } = await promisify(execFile)(bin, ['--version'], { windowsHide: true, timeout: 3000 })
+    return /^codex-cli (\d+\.\d+\.\d+)$/.exec(stdout.trim())?.[1]
+  } catch { return }
+}
+
+async function launch(profile) {
+  const { command, args, env, cwd } = profile
+  const bin = await findExecutable(command)
+  if (bin) {
     if (target === 'webui') console.log('Mở http://127.0.0.1:8787 khi máy chủ sẵn sàng.')
     return new Promise((resolveExit, reject) => {
       const child = spawn(bin, args, { cwd, env: { ...process.env, ...env }, stdio: 'inherit', shell: false })
@@ -336,11 +405,11 @@ async function launch(profile) {
       })
     })
   }
-  throw Error('Không tìm thấy ' + executable + ' trong PATH. Cài ứng dụng rồi mở lại terminal.')
+  throw Error('Không tìm thấy ' + command + ' trong PATH. Cài ứng dụng rồi mở lại terminal.')
 }
 
 async function antigravity(v) {
-  const { assignments, validateOrigin, launchIDE, installInfo } = await import('./antigravity.mjs')
+  const { effortCatalog, validateOrigin, launchIDE, installInfo } = await import('./antigravity.mjs')
   if (arg === 'activate') throw Error('Antigravity IDE dùng khóa API thường. Chạy hrx setup antigravity.')
   if (!['setup', 'run', 'status', 'repair', 'restore'].includes(arg)) throw Error('Xem hrx --help')
   if (arg === 'restore') {
@@ -365,23 +434,29 @@ async function antigravity(v) {
   }
   validateOrigin(settings.origin)
   if (arg !== 'status') await installInfo()
-  const ids = await clientModels(settings, target)
+  const efforts = new Map()
+  const ids = await clientModels(settings, target, efforts)
   const model = ids.includes(settings.model) ? settings.model : ids[0]
   const ordered = [model, ...ids.filter(id => id !== model)]
-  const slots = assignments(ordered, v?.slots)
+  const { slots, rows } = effortCatalog(ordered, efforts, v?.slots)
   if (arg === 'status') return console.log(settings.origin + ' · ' + ids.length + ' model HRX · ' + model)
   const next = { ...settings, model, slots }
   if (JSON.stringify(next) !== JSON.stringify(v)) await atomic(statePath, JSON.stringify(next))
   if (arg === 'run') {
     rl.close()
-    await launchIDE(next, ordered)
+    await launchIDE(next, rows)
     return
   }
   console.log('Đã kết nối ' + ids.length + ' model HRX. Chạy hrx run antigravity để mở IDE.')
 }
 
 async function run() {
-  if (urlArg && (arg !== 'setup' || !/^https?:\/\//i.test(urlArg))) throw Error('Ứng dụng hoặc URL không hợp lệ. Xem hrx --help.')
+  if (arg === 'effort') {
+    if (process.argv.length > 5 || (process.argv[2] && !clients.includes(process.argv[3])) || ['antigravity', 'cursor'].includes(target) ||
+        (process.argv[4] !== undefined && !['auto', ...effortLevels].includes(process.argv[4]))) throw Error('Dùng hrx effort <ứng dụng> [auto|low|medium|high|xhigh|max]. Cursor và Antigravity IDE dùng menu kết nối riêng.')
+  } else if (arg === 'model') {
+    if (!switchClients.includes(target) || process.argv.length > 5) throw Error('Dùng hrx model <ứng dụng> [model-id] với ' + switchClients.join(', ') + '.')
+  } else if (urlArg && (arg !== 'setup' || !/^https?:\/\//i.test(urlArg))) throw Error('Ứng dụng hoặc URL không hợp lệ. Xem hrx --help.')
   if (arg === 'run' && !runnable.includes(target)) throw Error('Dùng run với ' + runnable.join(', ') + '.')
   if (external && path) await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   await mkdir(dataDir, { recursive: true, mode: 0o700 })
@@ -415,6 +490,20 @@ async function run() {
     if (cmd === 'setup') return await setupRegularKey(v)
     if (target === 'cursor') throw Error('Quản lý khóa trong Cursor Settings → Models. Tắt Override OpenAI Base URL để dùng lại kết nối mặc định.')
     if (!v) throw Error('Chưa có cấu hình HRX cho ứng dụng này.')
+    if (cmd === 'effort') {
+      if (v.kind !== 'api-key') throw Error('Đổi mức suy luận dành cho khóa API thường.')
+      if (external) return await saveClient(v, v, 'effort')
+      const catalog = await apiKeyCatalog({ ...v, preferredEffort: undefined })
+      if (catalog.model !== v.model) throw Error('Model đã chọn không còn trong danh mục của khóa.')
+      const level = process.argv[4] ?? await pickEffort(v.model, catalog.levels, v.preferredEffort)
+      if (!level) return
+      if (level !== 'auto' && !catalog.levels.includes(level)) throw Error('Mức suy luận không được hỗ trợ cho ' + v.model + '.')
+      const next = { ...v, preferredEffort: level === 'auto' ? undefined : level }
+      const current = await read(path, null)
+      await saveConfiguration(current, restore(current ?? '', v.patch), v, next, { ...catalog, effort: next.preferredEffort || catalog.effort })
+      console.log('Mức suy luận mặc định của ' + target + ' · ' + level + '. Mở lại ứng dụng để áp dụng.')
+      return
+    }
     if (external) {
       if (cmd === 'run') {
         if ((await read(path, null)) !== v.written) throw Error('Cấu hình đã thay đổi. Kiểm tra tệp ' + path)
@@ -426,9 +515,17 @@ async function run() {
         console.log(target === 'roo' ? 'Đã gỡ tệp nhập. Xóa hồ sơ HRX đã nhập trong Roo Code nếu cần.' : 'Đã khôi phục cấu hình ' + target + '.')
         return
       }
-      if (cmd === 'repair') return await saveClient(v, v)
+      if (cmd === 'model') {
+        if (v.kind !== 'api-key') throw Error('Gói HRX chỉ dùng model của đơn.')
+        // Explicitly switching an older single-model setup reuses its existing gateway key.
+        return await saveClient(v, { ...v, models: v.models ?? 'all' }, 'model')
+      }
+      if (cmd === 'repair') return await saveClient(v, v, 'repair')
       if (cmd === 'status' && v.kind === 'pass') return show(await api(v.passOrigin, 'status', v.key))
-      if (cmd === 'status') return console.log(v.origin + ' · ' + (await clientModels(v, target)).length + ' model · ' + v.model)
+      if (cmd === 'status') {
+        const ids = await clientModels(v, target)
+        return console.log(v.origin + ' · ' + ids.length + ' model khả dụng · ' + v.model)
+      }
       throw Error('Xem hrx --help')
     }
     if (cmd === 'status') {

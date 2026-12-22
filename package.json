@@ -1,6 +1,6 @@
 {
   "name": "hrx-cli",
-  "version": "0.8.0",
+  "version": "0.10.1",
   "description": "Connect AI coding tools to HRX API, manage access passes and restore client settings.",
   "type": "module",
   "bin": {
@@ -11,6 +11,7 @@
     "config.mjs",
     "api-key.mjs",
     "clients.mjs",
+    "effort.mjs",
     "antigravity.mjs",
     "antigravity-chat.mjs",
     "update.mjs",

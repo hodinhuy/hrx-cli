@@ -2,6 +2,20 @@
 
 Công cụ dòng lệnh của [HRX API](https://api.hugorix.com) giúp thiết lập khóa API và kích hoạt gói theo giờ hoặc token. Cần Node.js 20 trở lên và ứng dụng muốn kết nối.
 
+## Chọn mức suy luận
+
+Chạy `hrx`, chọn **9. Mức suy luận**, rồi chọn ứng dụng. Hoặc chạy `hrx effort claude` để xem các mức mà model hiện tại hỗ trợ. Nhấn Enter để giữ nguyên, chọn 0 để bỏ mặc định HRX. Cursor dùng URL đã chọn trong trang kết nối. Antigravity IDE dùng menu con bên cạnh model.
+
+Pi và OMP ưu tiên mức đang chọn trong ứng dụng. Để mở với đúng mức đã chọn, dùng lệnh CLI in sau khi thiết lập, ví dụ `pi --model hrx/gpt-6.3-astra --thinking high`. Trên Windows, HRX dùng danh mục cục bộ cho Codex 0.142.5. Chạy `hrx repair codex` để tải lại sau khi thay đổi nhóm.
+
+Trong HRX, mở **Khóa API**, chọn ứng dụng và model, sau đó chọn **Mức suy luận**. Giữ **Theo ứng dụng** nếu muốn dùng mặc định hiện tại. Sao chép mã mới và chạy lại `hrx setup <ứng dụng>` khi thay đổi kết nối.
+
+- Antigravity IDE hiển thị mỗi model HRX một dòng. Di chuột lên tên model để chọn mức. CLI ưu tiên giữ mỗi model một vị trí rồi phân bổ các mức bổ sung trong 49 vị trí đã kiểm tra. Nếu IDE không trả về danh mục nhóm, HRX chỉ hiện mức mặc định của từng model.
+- Codex dùng danh mục của khóa. Claude Code có thể dùng `/effort` với các model được khai báo hỗ trợ. Pi dùng `/thinking`. OpenCode và Kilo dùng biến thể của model trong cấu hình provider.
+- Với ứng dụng dùng Base URL, ví dụ `https://gateway.example/effort/high/v1`, gateway bổ sung mức mặc định khi ứng dụng chưa gửi mức riêng. Tính năng này cần máy chủ HRX hỗ trợ đường dẫn `/effort/`. Model không hỗ trợ mức đã chọn giữ nguyên hành vi cũ.
+
+Sau khi cài bằng khóa API thường, có thể đổi mức bằng `hrx effort cline high` và bỏ tùy chỉnh bằng `hrx effort cline auto`. Thay `cline` bằng tên ứng dụng đã thiết lập. Mở lại ứng dụng sau khi thay đổi. Với Cursor, sao chép lại Base URL trong HRX. Với Antigravity IDE, chọn mức trong menu model.
+
 ## Bắt đầu nhanh
 
 Mở terminal rồi chạy lệnh sau để chọn ứng dụng trong menu.
@@ -18,7 +32,7 @@ hrx
 ```
 
 1. Mở [Khóa API](https://api.hugorix.com/keys), chọn **Sử dụng khóa API** và ứng dụng cần kết nối.
-2. Chọn model, sao chép mã thiết lập rồi dán vào lời nhắc của CLI. Bạn cũng có thể chọn mục 2 trong menu và nhập trực tiếp khóa của HRX API.
+2. Giữ tất cả model tương thích hoặc chọn một số model và model ưu tiên. Sao chép mã thiết lập rồi dán khi CLI hỏi. Bạn cũng có thể chọn mục 2 trong menu và nhập trực tiếp khóa của HRX API.
 3. Kiểm tra địa chỉ, nhập `y` và nhấn Enter để lưu. Mở lại ứng dụng hoặc chạy lệnh `hrx run` cho các ứng dụng trong bảng bên dưới.
 
 Mã thiết lập chứa khóa API. Không chia sẻ mã, không đưa mã vào câu lệnh hoặc Git. Công cụ lưu cấu hình và bản sao trên máy. Thư mục trạng thái mặc định là `~/.codex/hrx`. HRX CLI dùng chung trạng thái với `codex-unlimited` để người dùng cũ có thể chuyển lệnh mà không cần thiết lập lại.
@@ -40,6 +54,20 @@ hrx --help
 ```
 
 Nếu muốn tự nhập khóa và chọn gateway khác, chạy `hrx setup opencode https://api.hugorix.com/v1` với địa chỉ phù hợp. Các lệnh `setup`, `activate`, `status`, `repair` và `restore` mặc định dùng Codex nếu bỏ qua tên ứng dụng. Lệnh `hrx` không có tham số sẽ mở menu.
+
+### Cài nhiều model một lần
+
+Pi, Crush, Kilo Code, Factory Droid, Continue, Qwen Code, Roo Code và jcode hỗ trợ một mã thiết lập cho nhiều model. Trên trang Khóa API, chọn ứng dụng và giữ **Tất cả** hoặc chọn **Chọn riêng** để đánh dấu các model cần dùng. Chọn model ưu tiên rồi dán mã vào `hrx setup pi` (thay `pi` bằng tên ứng dụng tương ứng). Mở lại ứng dụng để đổi model. Nếu ứng dụng không có trường mặc định, HRX ghi model ưu tiên ở đầu danh sách.
+
+Với **Tất cả**, CLI lấy các model chat tương thích khi cài. Chạy `hrx repair pi` để cập nhật khi danh mục thay đổi. Với **Chọn riêng**, lệnh này giữ nguyên lựa chọn. Nếu một model đã bị gỡ, hãy tạo mã mới. Mã cũ chỉ định một model và mã gói có giới hạn vẫn giữ phạm vi cũ.
+
+Trong phần Claude, bạn có thể chọn model mặc định và gán riêng từng tên Opus, Sonnet, Haiku trước khi sao chép mã cho `hrx setup claude`. Tên nào chưa gán sẽ dùng model mặc định.
+
+### Đổi model mà không cần nhập lại khóa
+
+Với Cline CLI 3, Aider, CodeWhale, Smelt, ForgeCode và Open WebUI, HRX lưu lựa chọn **Tất cả** hoặc **Chọn riêng** và ghi model đang dùng vào cấu hình. Đóng ứng dụng, chạy `hrx model cline`, nhập số model rồi mở lại `cline`. Nếu biết ID, dùng `hrx model cline <model-id>`. Thay `cline` bằng `aider`, `codewhale`, `smelt`, `forge` hoặc `webui` cho các ứng dụng còn lại.
+
+Lệnh kiểm tra lại danh mục của khóa trước khi đổi. Với mã cũ chỉ chứa một model, lần đầu dùng lệnh này sẽ mở danh sách model chat tương thích. Gói giới hạn theo đơn vẫn chỉ dùng model đã mua. Mục **Chọn riêng** giới hạn danh sách trong HRX. Ứng dụng tự tải danh mục từ gateway có thể hiển thị thêm model.
 
 ## Ứng dụng được hỗ trợ
 
